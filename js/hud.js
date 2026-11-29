@@ -101,7 +101,7 @@ export function createHUD() {
     } else {
       ctx.fillStyle = '#54dfff';
       ctx.font = 'bold 66px Arial';
-      ctx.fillText('NEXUS VR · 3.2', 55, 94);
+      ctx.fillText('NEXUS VR · 3.3', 55, 94);
       ctx.fillStyle = '#afbed4';
       ctx.font = 'bold 34px Arial';
       ctx.fillText('CLASIFICACIÓN FÍSICA', 820, 89);

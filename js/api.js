@@ -1,14 +1,17 @@
+
 // =====================================================
 // NEXUS VR - PRACTICA 3.3
-// COMUNICACION CON FASTAPI Y AWS RDS
+// API DEL AULA VIRTUAL
+// Vercel + FastAPI + AWS RDS
+// Acceso sin contrasena
 // Archivo: js/api.js
 // =====================================================
 
-// Direccion temporal para pruebas mediante tunel SSH.
-const API_URL = 'http://127.0.0.1:18000';
+export const API_URL =
+    'https://vrproxy-two.vercel.app/api/proxy';
 
 // =====================================================
-// PETICIONES HTTP
+// PETICIONES HTTPS
 // =====================================================
 
 async function request(
@@ -16,36 +19,50 @@ async function request(
     metodo = 'GET',
     datos = null
 ) {
+
+    const url = new URL(API_URL);
+
+    url.searchParams.set('path', ruta);
+
     const controller = new AbortController();
 
     const timeout = setTimeout(
         () => controller.abort(),
-        15000
+        20000
     );
 
     const opciones = {
         method: metodo,
         signal: controller.signal,
-        cache: 'no-store'
+        cache: 'no-store',
+        headers: {
+            'Accept': 'application/json'
+        }
     };
 
     if (datos !== null) {
-        opciones.headers = {
-            'Content-Type': 'application/json'
-        };
 
-        opciones.body = JSON.stringify(datos);
+        opciones.headers['Content-Type'] =
+            'application/json';
+
+        opciones.body =
+            JSON.stringify(datos);
     }
 
     try {
+
         const respuesta = await fetch(
-            `${API_URL}${ruta}`,
+            url,
             opciones
         );
 
         const resultado = await respuesta.json();
 
-        if (!respuesta.ok || resultado.success === false) {
+        if (
+            !respuesta.ok ||
+            resultado.success === false
+        ) {
+
             throw new Error(
                 typeof resultado.detail === 'string'
                     ? resultado.detail
@@ -56,6 +73,7 @@ async function request(
         return resultado;
 
     } catch (error) {
+
         console.error(
             '[NEXUS API]',
             metodo,
@@ -66,6 +84,7 @@ async function request(
         throw error;
 
     } finally {
+
         clearTimeout(timeout);
     }
 }
@@ -75,6 +94,7 @@ async function request(
 // =====================================================
 
 export async function verificarConexion() {
+
     return request('/health');
 }
 
@@ -83,6 +103,7 @@ export async function verificarConexion() {
 // =====================================================
 
 export async function iniciarIntento() {
+
     return request(
         '/api/intentos',
         'POST'
@@ -100,14 +121,16 @@ export async function registrarClasificacion(
     idContenedor,
     claveEvento
 ) {
+
     return request(
         `/api/intentos/${idIntento}/clasificar`,
         'POST',
         {
-            token: token,
-            codigo: codigo,
+            token,
+            codigo,
             id_contenedor: idContenedor,
-            clave_evento: claveEvento || crypto.randomUUID()
+            clave_evento:
+                claveEvento || crypto.randomUUID()
         }
     );
 }
@@ -120,11 +143,12 @@ export async function finalizarIntento(
     idIntento,
     token
 ) {
+
     return request(
         `/api/intentos/${idIntento}/finalizar`,
         'POST',
         {
-            token: token
+            token
         }
     );
 }
@@ -137,11 +161,12 @@ export async function cancelarIntento(
     idIntento,
     token
 ) {
+
     return request(
         `/api/intentos/${idIntento}/cancelar`,
         'POST',
         {
-            token: token
+            token
         }
     );
 }
@@ -151,6 +176,7 @@ export async function cancelarIntento(
 // =====================================================
 
 export async function obtenerDashboard(idIntento) {
+
     return request(
         `/api/intentos/${idIntento}/dashboard`
     );
@@ -161,15 +187,17 @@ export async function obtenerDashboard(idIntento) {
 // =====================================================
 
 export async function obtenerEventos(idIntento) {
+
     return request(
         `/api/intentos/${idIntento}/eventos`
     );
 }
 
 // =====================================================
-// CONSULTAR TODOS LOS INTENTOS
+// CONSULTAR INTENTOS
 // =====================================================
 
 export async function obtenerIntentos() {
+
     return request('/api/intentos');
 }

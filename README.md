@@ -1,4 +1,4 @@
-# NEXUS VR — Práctica 3.2: Interacción virtual
+# NEXUS VR — Práctica 3.3: Monitoreo remoto de entornos virtuales
 
 Evolución de **NEXUS VR / práctica 3.1** a un laboratorio de clasificación geométrica con **física real** en navegador y seguimiento de manos para **Meta Quest 3**.
 
