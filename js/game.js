@@ -8,6 +8,15 @@ import {
   WORKSPACE
 } from './config.js';
 
+import {
+  verificarConexion,
+  iniciarIntento,
+  registrarClasificacion,
+  finalizarIntento,
+  cancelarIntento,
+  obtenerDashboard
+} from './api.js';
+
 export function createGame(lab) {
   const { pieces, bins, hud } = lab;
 
@@ -32,6 +41,498 @@ export function createGame(lab) {
   let lastHudAt = 0;
 
   const nowMs = () => performance.now();
+
+  // ==========================================
+  // INTEGRACION REMOTA NEXUS VR - PRACTICA 3.3
+  // ==========================================
+
+  let sesionRemota = null;
+
+  let comunicando = false;
+  let iniciandoRemoto = false;
+  let reiniciandoRemoto = false;
+  let pausaSolicitada = false;
+
+  let siguienteReintento = 0;
+
+  const eventosPendientes = [];
+
+  function estadoRemoto(respuesta) {
+    const datos =
+      respuesta?.resumen ??
+      respuesta?.intento ??
+      respuesta;
+
+    const registro = Array.isArray(datos)
+      ? datos[0]
+      : datos;
+
+    return String(
+      registro?.estado ?? ''
+    ).toUpperCase();
+  }
+
+  // ==========================================
+  // VALIDAR IDENTIFICADORES
+  // ==========================================
+
+  function validarIdentificadores() {
+
+    const esperados = new Set(
+      CATEGORIES.flatMap(c =>
+        Array.from(
+          { length: 5 },
+          (_, i) =>
+            `${c.prefix}-${String(i + 1).padStart(2, '0')}`
+        )
+      )
+    );
+
+    const codigos = new Set();
+
+    for (const piece of pieces) {
+
+      const categoria = CATEGORIES.find(
+        c => c.id === piece.category
+      );
+
+      if (
+        !categoria ||
+        !esperados.has(piece.codigo) ||
+        !piece.codigo.startsWith(categoria.prefix + '-') ||
+        codigos.has(piece.codigo) ||
+        piece.containerId !== categoria.containerId
+      ) {
+        throw new Error(
+          'Identificador incorrecto: ' + piece.codigo
+        );
+      }
+
+      codigos.add(piece.codigo);
+    }
+
+    if (
+      pieces.length !== 20 ||
+      codigos.size !== 20 ||
+      bins.length !== 4 ||
+      new Set(bins.map(b => b.id)).size !== 4
+    ) {
+      throw new Error(
+        'Se esperaban 20 figuras y 4 contenedores'
+      );
+    }
+
+    for (const bin of bins) {
+      if (!CATEGORIES.some(c => c.id === bin.id)) {
+        throw new Error(
+          'Contenedor desconocido: ' + bin.id
+        );
+      }
+    }
+
+    console.log(
+      '[NEXUS] Identificadores verificados: 20/20'
+    );
+  }
+
+  // ==========================================
+  // INICIAR INTENTO EN AWS
+  // ==========================================
+
+  async function start() {
+
+    if (
+      phase !== 'pending' ||
+      comunicando ||
+      sesionRemota
+    ) return;
+
+    unlockAudio();
+
+    comunicando = true;
+    iniciandoRemoto = true;
+    pausaSolicitada = false;
+
+    notify('Conectando con AWS...', 30000);
+    updateHUD(true);
+
+    try {
+
+      validarIdentificadores();
+
+      const health = await verificarConexion();
+
+      if (health.database !== 'connected') {
+        throw new Error(
+          'Base de datos no disponible'
+        );
+      }
+
+      const respuesta = await iniciarIntento();
+
+      const registro = Array.isArray(respuesta.intento)
+        ? respuesta.intento[0]
+        : respuesta.intento;
+
+      const id = Number(
+        respuesta.id_intento ??
+        registro?.id_intento
+      );
+
+      const token =
+        respuesta.token ??
+        registro?.token;
+
+      if (
+        !Number.isSafeInteger(id) ||
+        id <= 0 ||
+        typeof token !== 'string' ||
+        !token
+      ) {
+        throw new Error(
+          'Respuesta de inicio no reconocida'
+        );
+      }
+
+      sesionRemota = { id, token };
+
+      eventosPendientes.length = 0;
+      siguienteReintento = 0;
+
+      console.log(
+        '[NEXUS AWS] Intento iniciado:',
+        id
+      );
+
+      startLocal();
+
+      if (pausaSolicitada) {
+        pause();
+      }
+
+      updateHUD(true);
+
+    } catch (error) {
+
+      console.error(
+        '[NEXUS AWS] Error de inicio:',
+        error.message
+      );
+
+      notify(
+        'No se pudo confirmar el inicio en AWS.',
+        6000
+      );
+
+      updateHUD(true);
+
+    } finally {
+
+      comunicando = false;
+      iniciandoRemoto = false;
+    }
+  }
+
+  // ==========================================
+  // REGISTRAR CLASIFICACION
+  // ==========================================
+
+  function registerAttempt(piece, bin) {
+
+    if (
+      !sesionRemota ||
+      reiniciandoRemoto ||
+      piece.state === 'syncing' ||
+      piece.countedReleaseId === piece.releaseId
+    ) return;
+
+    // Usar el contenedor REAL donde quedo la figura.
+    const categoriaDestino = CATEGORIES.find(
+      c => c.id === bin.id
+    );
+
+    if (!categoriaDestino) {
+      notify('Contenedor no identificado', 5000);
+      return;
+    }
+
+    eventosPendientes.push({
+      piece,
+      bin,
+      codigo: piece.codigo,
+      idContenedor: categoriaDestino.containerId,
+      claveEvento: crypto.randomUUID(),
+      confirmado: false,
+      bloqueado: false,
+      fallos: 0
+    });
+
+    piece.state = 'syncing';
+
+    void sincronizarEventos();
+  }
+
+  // ==========================================
+  // SINCRONIZAR EVENTOS CON AWS
+  // ==========================================
+
+  async function sincronizarEventos() {
+
+    if (
+      comunicando ||
+      reiniciandoRemoto ||
+      !sesionRemota ||
+      !eventosPendientes.length ||
+      eventosPendientes[0].bloqueado ||
+      nowMs() < siguienteReintento
+    ) return;
+
+    comunicando = true;
+
+    const evento = eventosPendientes[0];
+
+    try {
+
+      const correcto =
+        evento.piece.category === evento.bin.id;
+
+      if (!evento.confirmado) {
+
+        const respuesta =
+          await registrarClasificacion(
+            sesionRemota.id,
+            sesionRemota.token,
+            evento.codigo,
+            evento.idContenedor,
+            evento.claveEvento
+          );
+
+        const registro = respuesta.evento;
+
+        if (!registro) {
+          throw new Error(
+            'AWS no confirmo el evento'
+          );
+        }
+
+        const valor = String(
+          registro.es_correcto
+        ).toLowerCase();
+
+        if (
+          !['true', 'false', '1', '0'].includes(valor)
+        ) {
+          evento.bloqueado = true;
+
+          throw new Error(
+            'Respuesta de clasificacion desconocida'
+          );
+        }
+
+        const correctoServidor =
+          valor === 'true' || valor === '1';
+
+        if (correctoServidor !== correcto) {
+
+          evento.bloqueado = true;
+
+          throw new Error(
+            'Clasificacion local y remota diferentes'
+          );
+        }
+
+        evento.confirmado = true;
+
+        console.log(
+          '[NEXUS AWS] Evento confirmado:',
+          evento.codigo,
+          correcto ? 'ACIERTO' : 'ERROR'
+        );
+      }
+
+      // ======================================
+      // FINALIZAR AL COMPLETAR 20 FIGURAS
+      // ======================================
+
+      if (correcto && hits === 19) {
+
+        let dashboard = await obtenerDashboard(
+          sesionRemota.id
+        );
+
+        if (
+          estadoRemoto(dashboard) !== 'FINALIZADO'
+        ) {
+
+          const respuesta =
+            await finalizarIntento(
+              sesionRemota.id,
+              sesionRemota.token
+            );
+
+          if (
+            estadoRemoto(respuesta) !== 'FINALIZADO'
+          ) {
+
+            dashboard = await obtenerDashboard(
+              sesionRemota.id
+            );
+
+            if (
+              estadoRemoto(dashboard) !== 'FINALIZADO'
+            ) {
+              throw new Error(
+                'Finalizacion no confirmada'
+              );
+            }
+          }
+        }
+
+        console.log(
+          '[NEXUS AWS] Intento finalizado:',
+          sesionRemota.id
+        );
+      }
+
+      // Actualizar el HUD solamente despues
+      // de recibir la confirmacion de AWS.
+      eventosPendientes.shift();
+
+      siguienteReintento = 0;
+
+      aplicarClasificacionConfirmada(
+        evento.piece,
+        evento.bin
+      );
+
+    } catch (error) {
+
+      evento.fallos++;
+
+      siguienteReintento =
+        nowMs() +
+        Math.min(15000, evento.fallos * 3000);
+
+      console.error(
+        '[NEXUS AWS] Error de sincronizacion:',
+        error.message
+      );
+
+      notify(
+        evento.bloqueado
+          ? 'Datos incompatibles. Pulsa REINICIAR.'
+          : 'Conexion interrumpida. Reintentando...',
+        5000
+      );
+
+      updateHUD(true);
+
+    } finally {
+
+      comunicando = false;
+    }
+  }
+
+  // ==========================================
+  // CANCELAR Y REINICIAR
+  // ==========================================
+
+  async function reset() {
+
+    if (comunicando || reiniciandoRemoto) {
+
+      notify(
+        'Espera la sincronizacion y pulsa REINICIAR.',
+        4000
+      );
+
+      return;
+    }
+
+    if (!sesionRemota) {
+
+      eventosPendientes.length = 0;
+
+      resetLocal();
+      return;
+    }
+
+    comunicando = true;
+    reiniciandoRemoto = true;
+
+    try {
+
+      let dashboard = await obtenerDashboard(
+        sesionRemota.id
+      );
+
+      let estado = estadoRemoto(dashboard);
+
+      if (
+        estado !== 'FINALIZADO' &&
+        estado !== 'CANCELADO'
+      ) {
+
+        const respuesta =
+          await cancelarIntento(
+            sesionRemota.id,
+            sesionRemota.token
+          );
+
+        estado = estadoRemoto(respuesta);
+
+        if (estado !== 'CANCELADO') {
+
+          dashboard = await obtenerDashboard(
+            sesionRemota.id
+          );
+
+          estado = estadoRemoto(dashboard);
+
+          if (
+            estado !== 'CANCELADO' &&
+            estado !== 'FINALIZADO'
+          ) {
+            throw new Error(
+              'Cancelacion no confirmada'
+            );
+          }
+        }
+      }
+
+      console.log(
+        '[NEXUS AWS] Intento cerrado:',
+        sesionRemota.id,
+        estado
+      );
+
+      sesionRemota = null;
+      eventosPendientes.length = 0;
+      siguienteReintento = 0;
+      pausaSolicitada = false;
+
+      resetLocal();
+
+    } catch (error) {
+
+      console.error(
+        '[NEXUS AWS] Error al reiniciar:',
+        error.message
+      );
+
+      notify(
+        'No se pudo confirmar el reinicio en AWS.',
+        6000
+      );
+
+      updateHUD(true);
+
+    } finally {
+
+      comunicando = false;
+      reiniciandoRemoto = false;
+    }
+  }
 
   // ==========================================
   // CRONOMETRO Y MENSAJES
@@ -129,7 +630,7 @@ export function createGame(lab) {
   // INICIO, PAUSA Y REANUDACION
   // ==========================================
 
-  function start() {
+  function startLocal() {
     if (phase !== 'pending') return;
 
     unlockAudio();
@@ -143,6 +644,11 @@ export function createGame(lab) {
   }
 
   function pause() {
+
+    if (iniciandoRemoto && phase === 'pending') {
+      pausaSolicitada = true;
+      return;
+    }
     if (phase !== 'active') return;
 
     elapsed = elapsedSeconds();
@@ -152,6 +658,11 @@ export function createGame(lab) {
   }
 
   function resume() {
+
+    if (iniciandoRemoto && phase === 'pending') {
+      pausaSolicitada = false;
+      return;
+    }
     if (phase !== 'paused') return;
 
     phase = 'active';
@@ -199,10 +710,12 @@ export function createGame(lab) {
 
   function canGrab(piece) {
     return phase === 'active' &&
+      !reiniciandoRemoto &&
       ![
         'held',
         'classified',
-        'recovering'
+        'recovering',
+        'syncing'
       ].includes(piece.state);
   }
 
@@ -310,7 +823,7 @@ export function createGame(lab) {
   // REINICIAR PARTIDA
   // ==========================================
 
-  function reset() {
+  function resetLocal() {
     hits = 0;
     errors = 0;
     attempts = 0;
@@ -438,7 +951,7 @@ export function createGame(lab) {
   // REGISTRAR INTENTO
   // ==========================================
 
-  function registerAttempt(piece, bin) {
+  function aplicarClasificacionConfirmada(piece, bin) {
     // Un intento por cada liberacion.
     if (
       piece.countedReleaseId ===
@@ -568,7 +1081,7 @@ export function createGame(lab) {
   // ==========================================
 
   function updatePhysicsRules(dt) {
-    if (phase !== 'active') return;
+    if (phase !== 'active' || reiniciandoRemoto) return;
 
     const now = nowMs();
 
@@ -588,7 +1101,8 @@ export function createGame(lab) {
       // Figuras clasificadas o sujetadas.
       if (
         piece.state === 'classified' ||
-        piece.state === 'held'
+        piece.state === 'held' ||
+        piece.state === 'syncing'
       ) continue;
 
       const p = piece.body.position;
@@ -729,6 +1243,7 @@ export function createGame(lab) {
             pyramidFallback
           ) {
             registerAttempt(piece, inside);
+            continue;
           }
 
         } else {
@@ -823,6 +1338,16 @@ export function createGame(lab) {
   // ==========================================
 
   function update(dt) {
+
+    if (
+      eventosPendientes.length &&
+      !comunicando &&
+      !reiniciandoRemoto &&
+      !eventosPendientes[0].bloqueado &&
+      nowMs() >= siguienteReintento
+    ) {
+      void sincronizarEventos();
+    }
     updatePhysicsRules(dt);
     updateHUD();
   }
