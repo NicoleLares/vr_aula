@@ -17,7 +17,8 @@ export const API_URL =
 async function request(
     ruta,
     metodo = 'GET',
-    datos = null
+    datos = null,
+    tokenBearer = null
 ) {
 
     const url = new URL(API_URL);
@@ -39,6 +40,11 @@ async function request(
             'Accept': 'application/json'
         }
     };
+
+    if (tokenBearer) {
+        opciones.headers['Authorization'] =
+            `Bearer ${tokenBearer}`;
+    }
 
     if (datos !== null) {
 
@@ -95,7 +101,7 @@ async function request(
 
 export async function verificarConexion() {
 
-    return request('/health');
+    return request('/api/ready');
 }
 
 // =====================================================
@@ -121,18 +127,22 @@ export async function registrarClasificacion(
     idContenedor,
     claveEvento
 ) {
-
-    return request(
-        `/api/intentos/${idIntento}/clasificar`,
+    const evento = await request(
+        `/api/intentos/${idIntento}/eventos`,
         'POST',
         {
-            token,
             codigo,
             id_contenedor: idContenedor,
-            clave_evento:
-                claveEvento || crypto.randomUUID()
-        }
+            clave_evento: claveEvento || crypto.randomUUID()
+        },
+        token
     );
+
+    return {
+        success: true,
+        id_intento: idIntento,
+        evento
+    };
 }
 
 // =====================================================
@@ -143,14 +153,18 @@ export async function finalizarIntento(
     idIntento,
     token
 ) {
-
-    return request(
+    const intento = await request(
         `/api/intentos/${idIntento}/finalizar`,
-        'POST',
-        {
-            token
-        }
+        'PUT',
+        null,
+        token
     );
+
+    return {
+        success: true,
+        id_intento: idIntento,
+        intento
+    };
 }
 
 // =====================================================
@@ -161,14 +175,18 @@ export async function cancelarIntento(
     idIntento,
     token
 ) {
-
-    return request(
+    const intento = await request(
         `/api/intentos/${idIntento}/cancelar`,
-        'POST',
-        {
-            token
-        }
+        'PUT',
+        null,
+        token
     );
+
+    return {
+        success: true,
+        id_intento: idIntento,
+        intento
+    };
 }
 
 // =====================================================
